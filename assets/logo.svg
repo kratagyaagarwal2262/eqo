@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="eqo logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF5C8A"/>
+      <stop offset="0.55" stop-color="#C13CFF"/>
+      <stop offset="1" stop-color="#5B2EFF"/>
+    </linearGradient>
+    <radialGradient id="shine" cx="0.25" cy="0.15" r="0.75">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="drop" x="-50%" y="-50%" width="200%" height="200%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#2A0A5E" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#shine)"/>
+  <g stroke="#fff" stroke-opacity="0.28" stroke-width="12" stroke-linecap="round">
+    <path d="M136 132V380M196 132V380M256 132V380M316 132V380M376 132V380"/>
+  </g>
+  <path d="M136 266 C154.7 273.0 176.0 287.3 196 292 C216.0 296.7 236.0 299.0 256 294 C276.0 289.0 296.0 281.0 316 262 C336.0 243.0 357.3 205.3 376 180"
+        fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" filter="url(#drop)"/>
+  <g fill="#fff" filter="url(#drop)"><circle cx="136" cy="266" r="21"/><circle cx="196" cy="292" r="21"/><circle cx="256" cy="294" r="21"/><circle cx="316" cy="262" r="21"/><circle cx="376" cy="180" r="21"/></g>
+  <path d="M414 92 Q418 118 444 122 Q418 126 414 152 Q410 126 384 122 Q410 118 414 92Z" fill="#fff"/>
+</svg>
