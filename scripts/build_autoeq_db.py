@@ -35,15 +35,17 @@ def parse(file: Path):
 
 
 def main(repo: Path, project: Path):
-    results = repo / "results"
+    results = (repo / "results").resolve()
     entries, seen, missing = [], set(), 0
     for line in (results / "INDEX.md").read_text(encoding="utf-8").splitlines():
         m = LINE.match(line.strip())
         if not m or m["name"] in seen:
             continue
-        folder = results / unquote(m["path"])
-        file = folder / f"{folder.name} ParametricEQ.txt"
-        if not file.exists():
+        folder = (results / unquote(m["path"])).resolve()
+        if not folder.is_relative_to(results):
+            continue
+        file = (folder / f"{folder.name} ParametricEQ.txt").resolve()
+        if not file.is_relative_to(results) or not file.exists():
             missing += 1
             continue
         preamp, filters = parse(file)

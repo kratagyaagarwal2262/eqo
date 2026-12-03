@@ -42,7 +42,7 @@ swift test             # DSP unit tests, for the trust issues
 
 On first launch macOS asks for **System Audio Recording** permission. Say yes; eqo can't fix what it can't
 hear. Already said no? Go to System Settings › Privacy & Security › Screen & System Audio Recording and
-switch eqo on.
+switch eqo on. eqo has no network code—your audio never leaves your Mac.
 
 ## How it works (for the nerds)
 
