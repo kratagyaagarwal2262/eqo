@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  macOS 14.2+ · no audio driver · no subscription · no apologies
+  macOS 14.2+ · Windows coming soon · no audio driver · no subscription · no apologies
 </p>
 
 ---
