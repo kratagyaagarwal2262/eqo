@@ -1,35 +1,53 @@
 import CoreAudio
 import EQCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The drop-down panel: Control Center–style glass tiles on a glass sheet.
 struct EqualiserView: View {
     @Bindable var model: EqualiserModel
+    @State private var isDropTargeted = false
 
     var body: some View {
         GlassGroup(spacing: 10) {
             VStack(spacing: 10) {
                 PowerTile(model: model)
 
-                Tile {
-                    ProfileBar(model: model)
-                    ResponseCurve(chain: model.chain)
-                        .frame(height: 56)
-                        .opacity(model.isEnabled ? 1 : 0.4)
+                if let banner = model.statusBanner, model.panelMode == .equaliser {
+                    statusBannerPill(banner)
                 }
 
-                Tile { bands }
+                switch model.panelMode {
+                case .equaliser:
+                    Tile {
+                        ProfileBar(model: model)
+                        ResponseCurve(chain: model.chain)
+                            .frame(height: 56)
+                            .opacity(model.isEnabled ? 1 : 0.4)
+                    }
 
-                Tile {
-                    ToneSlider(title: "Bass", value: $model.settings.bass)
-                    ToneSlider(title: "Treble", value: $model.settings.treble)
-                    ToneSlider(title: "Preamp", value: $model.settings.preamp)
-                    BalanceSlider(value: $model.balance)
-                        .disabled(model.currentDevice == nil)
+                    Tile { bands }
+
+                    Tile {
+                        ToneSlider(title: "Bass", value: $model.settings.bass)
+                        ToneSlider(title: "Treble", value: $model.settings.treble)
+                        ToneSlider(title: "Preamp", value: $model.settings.preamp)
+                        BalanceSlider(value: $model.balance)
+                            .disabled(model.currentDevice == nil)
+                    }
+
+                    Tile { CorrectionSection(model: model) }
+                    Tile { LoudnessSection(model: model) }
+
+                case .share:
+                    if let banner = model.statusBanner {
+                        statusBannerPill(banner)
+                    }
+                    Tile { ShareProfileView(model: model) }
+
+                case .importProfile:
+                    Tile { ImportProfileView(model: model) }
                 }
-
-                Tile { CorrectionSection(model: model) }
-                Tile { LoudnessSection(model: model) }
 
                 footer
                     .padding(.horizontal, 8)
@@ -39,6 +57,83 @@ struct EqualiserView: View {
         .padding(12)
         .frame(width: 400)
         .glassPanel(cornerRadius: 26)
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(isDropTargeted ? 0.8 : 0), lineWidth: 2)
+        )
+        .onDrop(of: [.fileURL, .plainText], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+    }
+
+    private func statusBannerPill(_ banner: String) -> some View {
+        HStack(spacing: 8) {
+            Label(banner, systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+            Button {
+                model.dismissStatusBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassTile(cornerRadius: 12)
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let direct = item as? URL {
+                        url = direct
+                    } else if let nsurl = item as? NSURL {
+                        url = nsurl as URL
+                    } else if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                            ?? String(data: data, encoding: .utf8).flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    } else if let str = item as? String {
+                        url = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
+                    } else {
+                        url = nil
+                    }
+                    guard let url else { return }
+                    Task { @MainActor in
+                        model.stageImport(from: url)
+                    }
+                }
+                return true
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                    let text: String?
+                    if let str = item as? String {
+                        text = str
+                    } else if let nsstr = item as? NSString {
+                        text = nsstr as String
+                    } else if let data = item as? Data {
+                        text = String(data: data, encoding: .utf8)
+                    } else {
+                        text = nil
+                    }
+                    guard let text else { return }
+                    Task { @MainActor in
+                        model.stageImport(fromText: text)
+                    }
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private var bands: some View {
@@ -233,6 +328,16 @@ struct ProfileBar: View {
                         Text("= \(preset)").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button(action: model.openShare) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Share this profile")
+                    Button(action: model.openImport) {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Import a shared profile")
                     Button("Reset", action: model.resetToFlat)
                         .disabled(model.settings == .flat)
                 }
@@ -270,6 +375,9 @@ struct ProfileBar: View {
             Button("Rename…") { startRename(model.activeProfileID) }
             Button("Delete “\(model.activeProfile.name)”", role: .destructive, action: model.deleteActiveProfile)
                 .disabled(model.profiles.count < 2)
+            Divider()
+            Button("Share Profile…", action: model.openShare)
+            Button("Import Profile…", action: model.openImport)
         } label: {
             Text(model.activeProfile.name)
         }

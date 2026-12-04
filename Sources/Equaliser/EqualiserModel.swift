@@ -3,10 +3,44 @@ import CoreAudio
 import EQCore
 import Observation
 import ServiceManagement
+import UniformTypeIdentifiers
 
 @MainActor
 @Observable
 final class EqualiserModel {
+    enum PanelMode: Equatable {
+        case equaliser
+        case share
+        case importProfile
+    }
+
+    struct RememberedDevice: Identifiable, Hashable {
+        let uid: String
+        let name: String
+        let kind: OutputKind
+        let isCurrent: Bool
+        let memory: DeviceMemory
+
+        var id: String { uid }
+
+        static func == (lhs: RememberedDevice, rhs: RememberedDevice) -> Bool {
+            lhs.uid == rhs.uid &&
+            lhs.name == rhs.name &&
+            lhs.kind == rhs.kind &&
+            lhs.isCurrent == rhs.isCurrent &&
+            lhs.memory == rhs.memory
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(uid)
+            hasher.combine(name)
+            hasher.combine(kind)
+            hasher.combine(isCurrent)
+            hasher.combine(memory.profileID)
+            hasher.combine(memory.lastUsed)
+        }
+    }
+
     private enum Key {
         static let library = "library"
         static let legacySettings = "settings" // single-profile saves from the first version
@@ -63,12 +97,37 @@ final class EqualiserModel {
     /// A model that probably matches the current device's name, for the user to confirm.
     private(set) var suggestion: HeadphoneCorrection?
 
+    var panelMode: PanelMode = .equaliser
+    private(set) var stagedImport: SharedProfile?
+    var importError: String?
+    private(set) var statusBanner: String?
+    var isPresentingExternalUI = false
+
     // MARK: Derived state
 
     var currentDevice: AudioOutputDevice? { devices.first { $0.id == defaultDeviceID } }
     var currentMemory: DeviceMemory? { currentDevice.flatMap { library.devices[$0.uid] } }
     var profiles: [Profile] { library.profiles }
     var activeProfile: Profile { library.profile(activeProfileID) ?? library.profiles[0] }
+    var pendingImports: [PendingHeadphoneImport] { library.pendingImports }
+
+    var rememberedDevices: [RememberedDevice] {
+        let currentUID = currentDevice?.uid
+        return library.devices.map { uid, memory in
+            RememberedDevice(
+                uid: uid,
+                name: memory.name,
+                kind: memory.kind,
+                isCurrent: uid == currentUID,
+                memory: memory
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.isCurrent != rhs.isCurrent { return lhs.isCurrent }
+            if lhs.memory.lastUsed != rhs.memory.lastUsed { return lhs.memory.lastUsed > rhs.memory.lastUsed }
+            return lhs.uid < rhs.uid
+        }
+    }
 
     /// The active profile's sliders; editing them edits the profile.
     var settings: EQSettings {
@@ -121,6 +180,7 @@ final class EqualiserModel {
     @ObservationIgnored private var volumeListener: PropertyListener?
     @ObservationIgnored private var activatedDeviceUID: String?
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored private var statusBannerTask: Task<Void, Never>?
 
     init() {
         let saved = defaults.data(forKey: Key.library).flatMap { try? JSONDecoder().decode(Library.self, from: $0) }
@@ -195,6 +255,214 @@ final class EqualiserModel {
     func apply(_ preset: EQPreset) { settings = preset.settings }
 
     func resetToFlat() { settings = .flat }
+
+    func removePendingImport(_ id: UUID) {
+        library.pendingImports.removeAll { $0.id == id }
+    }
+
+    // MARK: Sharing & Importing
+
+    static var eqoContentType: UTType {
+        UTType(filenameExtension: SharedProfile.fileExtension, conformingTo: .json) ?? .json
+    }
+
+    func openShare() {
+        importError = nil
+        panelMode = .share
+    }
+
+    func openImport() {
+        importError = nil
+        stagedImport = nil
+        panelMode = .importProfile
+    }
+
+    func closeShareOrImport() {
+        stagedImport = nil
+        importError = nil
+        panelMode = .equaliser
+    }
+
+    func dismissStatusBanner() {
+        statusBannerTask?.cancel()
+        statusBannerTask = nil
+        statusBanner = nil
+    }
+
+    private func showStatusBanner(_ message: String) {
+        statusBannerTask?.cancel()
+        statusBanner = message
+        statusBannerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.statusBanner = nil
+            self?.statusBannerTask = nil
+        }
+    }
+
+    func makeSharedProfile(
+        profileID: UUID,
+        headphone: String?,
+        correction: HeadphoneCorrection?,
+        includeCorrection: Bool,
+        note: String?
+    ) -> SharedProfile {
+        let profile = library.profile(profileID) ?? activeProfile
+        let includedCorrection = includeCorrection ? correction : nil
+        return SharedProfile(
+            name: profile.name,
+            headphone: headphone,
+            settings: profile.settings,
+            correction: includedCorrection,
+            correctionEnabled: includedCorrection != nil,
+            note: note
+        )
+    }
+
+    func defaultHeadphoneName(forDeviceUID uid: String?) -> String {
+        guard let uid else { return "" }
+        if let memory = library.devices[uid] {
+            if let correction = memory.correction { return correction.name }
+            if memory.kind != .builtIn { return SharedProfile.cleanHeadphoneName(memory.name) }
+            return ""
+        }
+        if let device = currentDevice, device.uid == uid, device.kind != .builtIn {
+            return SharedProfile.cleanHeadphoneName(device.name)
+        }
+        return ""
+    }
+
+    func copyShareLink(for shared: SharedProfile) -> Bool {
+        do {
+            let link = try shared.encodeShareLink()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(link, forType: .string)
+            importError = nil
+            return true
+        } catch {
+            importError = error.localizedDescription
+            return false
+        }
+    }
+
+    func writeTempShareFile(for shared: SharedProfile) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eqo-share-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(shared.suggestedFilename)
+        let data = try shared.encodeFileData()
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    func exportFile(for shared: SharedProfile) {
+        isPresentingExternalUI = true
+        defer { isPresentingExternalUI = false }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [Self.eqoContentType]
+        panel.nameFieldStringValue = shared.suggestedFilename
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try shared.encodeFileData()
+            try data.write(to: url, options: .atomic)
+            importError = nil
+            showStatusBanner("Saved \(url.lastPathComponent)")
+        } catch {
+            importError = error.localizedDescription
+        }
+    }
+
+    func chooseImportFile() {
+        isPresentingExternalUI = true
+        defer { isPresentingExternalUI = false }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [Self.eqoContentType, .json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        stageImport(from: url)
+    }
+
+    func clipboardSharedProfile() -> SharedProfile? {
+        guard let str = NSPasteboard.general.string(forType: .string) else { return nil }
+        return try? SharedProfile.parse(str)
+    }
+
+    func stageImport(_ shared: SharedProfile) {
+        stagedImport = shared
+        importError = nil
+        panelMode = .importProfile
+    }
+
+    func stageImport(from url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            stagedImport = try SharedProfile.decode(url: url)
+            importError = nil
+            panelMode = .importProfile
+        } catch {
+            stagedImport = nil
+            importError = error.localizedDescription
+            panelMode = .importProfile
+        }
+    }
+
+    func stageImport(fromText text: String) {
+        do {
+            stagedImport = try SharedProfile.parse(text)
+            importError = nil
+            panelMode = .importProfile
+        } catch {
+            stagedImport = nil
+            importError = error.localizedDescription
+            panelMode = .importProfile
+        }
+    }
+
+    func recommendedImportTarget(for shared: SharedProfile) -> ImportTarget {
+        if let headphone = shared.headphone,
+           let matchedUID = library.matchingDeviceUID(forHeadphone: headphone) {
+            return .device(uid: matchedUID)
+        }
+        if let current = currentDevice, current.kind != .builtIn {
+            return .device(uid: current.uid)
+        }
+        if let headphone = shared.headphone {
+            return .whenHeadphoneConnects(headphone: headphone)
+        }
+        if let current = currentDevice {
+            return .device(uid: current.uid)
+        }
+        return .libraryOnly
+    }
+
+    func performImport(_ shared: SharedProfile, name: String, target: ImportTarget) {
+        let profile = library.importShared(shared, customName: name, target: target)
+        switch target {
+        case .device(let uid) where uid == currentDevice?.uid:
+            activeProfileID = profile.id
+            refreshSuggestion()
+            pushChain()
+            showStatusBanner("Imported “\(profile.name)” for \(currentDevice?.name ?? "current output")")
+        case .device(let uid):
+            showStatusBanner("Imported “\(profile.name)” for \(library.devices[uid]?.name ?? "saved device")")
+        case .whenHeadphoneConnects(let headphone):
+            showStatusBanner("Saved “\(profile.name)” — applies when \(headphone) connects")
+        case .libraryOnly:
+            showStatusBanner("Imported “\(profile.name)” to profiles")
+        }
+        stagedImport = nil
+        importError = nil
+        panelMode = .equaliser
+    }
 
     // MARK: Headphone correction
 

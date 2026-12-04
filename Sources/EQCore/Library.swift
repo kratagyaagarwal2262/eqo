@@ -55,21 +55,55 @@ public struct DeviceMemory: Codable, Equatable, Sendable {
     public var activeCorrection: HeadphoneCorrection? { correctionEnabled ? correction : nil }
 }
 
+public struct PendingHeadphoneImport: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var headphone: String
+    public var profileID: UUID
+    public var correction: HeadphoneCorrection?
+    public var correctionEnabled: Bool
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        headphone: String,
+        profileID: UUID,
+        correction: HeadphoneCorrection? = nil,
+        correctionEnabled: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.headphone = headphone
+        self.profileID = profileID
+        self.correction = correction
+        self.correctionEnabled = correctionEnabled
+        self.createdAt = createdAt
+    }
+}
+
+public enum ImportTarget: Equatable, Hashable, Sendable {
+    case device(uid: String)
+    case whenHeadphoneConnects(headphone: String)
+    case libraryOnly
+}
+
 /// All saved state: profiles, per-device memory and loudness preferences.
 public struct Library: Codable, Equatable, Sendable {
     public var profiles: [Profile]
     public var devices: [String: DeviceMemory]
     public var loudnessEnabled: Bool
     public var loudnessAmount: Double
+    public var pendingImports: [PendingHeadphoneImport]
 
     public init(profiles: [Profile] = [Profile(name: "Default", settings: .flat)],
                 devices: [String: DeviceMemory] = [:],
                 loudnessEnabled: Bool = false,
-                loudnessAmount: Double = 0.6) {
+                loudnessAmount: Double = 0.6,
+                pendingImports: [PendingHeadphoneImport] = []) {
         self.profiles = profiles.isEmpty ? [Profile(name: "Default", settings: .flat)] : profiles
         self.devices = devices
         self.loudnessEnabled = loudnessEnabled
         self.loudnessAmount = loudnessAmount
+        self.pendingImports = pendingImports
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,7 +112,8 @@ public struct Library: Codable, Equatable, Sendable {
             profiles: try c.decodeIfPresent([Profile].self, forKey: .profiles) ?? [],
             devices: try c.decodeIfPresent([String: DeviceMemory].self, forKey: .devices) ?? [:],
             loudnessEnabled: try c.decodeIfPresent(Bool.self, forKey: .loudnessEnabled) ?? false,
-            loudnessAmount: try c.decodeIfPresent(Double.self, forKey: .loudnessAmount) ?? 0.6
+            loudnessAmount: try c.decodeIfPresent(Double.self, forKey: .loudnessAmount) ?? 0.6,
+            pendingImports: try c.decodeIfPresent([PendingHeadphoneImport].self, forKey: .pendingImports) ?? []
         )
     }
 
@@ -96,10 +131,157 @@ public struct Library: Codable, Equatable, Sendable {
         return sameKind?.profileID ?? (profile(fallback) != nil ? fallback : profiles[0].id)
     }
 
+    /// Finds a remembered device UID matching `headphone` by exact name/correction or fuzzy model match.
+    public func matchingDeviceUID(forHeadphone headphone: String) -> String? {
+        let trimmed = headphone.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let targetLower = trimmed.lowercased()
+
+        let exactMatch = devices
+            .filter { _, memory in
+                memory.correction?.name.lowercased() == targetLower ||
+                SharedProfile.cleanHeadphoneName(memory.name).lowercased() == targetLower ||
+                memory.name.lowercased() == targetLower
+            }
+            .max {
+                ($0.value.lastUsed, $0.key) < ($1.value.lastUsed, $1.key)
+            }
+        if let exactMatch {
+            return exactMatch.key
+        }
+
+        var best: (uid: String, score: Double, lastUsed: Date)?
+        for (uid, memory) in devices {
+            let nameScore = memory.kind == .builtIn
+                ? 0
+                : HeadphoneMatcher.score(device: memory.name, candidate: trimmed)
+            let correctionScore: Double
+            if let corrName = memory.correction?.name {
+                correctionScore = max(
+                    HeadphoneMatcher.score(device: corrName, candidate: trimmed),
+                    HeadphoneMatcher.score(device: trimmed, candidate: corrName)
+                )
+            } else {
+                correctionScore = 0
+            }
+
+            let score = max(nameScore, correctionScore)
+            guard score >= 0.75 else { continue }
+
+            if let current = best {
+                if (score, memory.lastUsed, uid) > (current.score, current.lastUsed, current.uid) {
+                    best = (uid, score, memory.lastUsed)
+                }
+            } else {
+                best = (uid, score, memory.lastUsed)
+            }
+        }
+
+        return best?.uid
+    }
+
+    /// Imports a shared profile into the library and optionally assigns it to a device or pending headphone target.
+    @discardableResult
+    public mutating func importShared(
+        _ shared: SharedProfile,
+        customName: String? = nil,
+        target: ImportTarget,
+        now: Date = Date()
+    ) -> Profile {
+        let requestedName: String
+        if let customName {
+            let trimmedCustom = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+            requestedName = trimmedCustom.isEmpty ? shared.name : trimmedCustom
+        } else {
+            requestedName = shared.name
+        }
+
+        let profile = addProfile(named: requestedName, settings: shared.settings)
+
+        switch target {
+        case .device(let uid):
+            if var memory = devices[uid] {
+                memory.profileID = profile.id
+                if let correction = shared.correction {
+                    memory.correction = correction
+                    memory.correctionEnabled = shared.correctionEnabled
+                    memory.suggestionDismissed = true
+                } else {
+                    memory.correctionEnabled = false
+                }
+                devices[uid] = memory
+            }
+        case .whenHeadphoneConnects(let headphone):
+            let trimmed = headphone.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let targetLower = trimmed.lowercased()
+                let targetTokens = HeadphoneMatcher.tokens(trimmed)
+                pendingImports.removeAll { existing in
+                    if existing.headphone.lowercased() == targetLower {
+                        return true
+                    }
+                    return !targetTokens.isEmpty && HeadphoneMatcher.tokens(existing.headphone) == targetTokens
+                }
+                pendingImports.append(
+                    PendingHeadphoneImport(
+                        headphone: trimmed,
+                        profileID: profile.id,
+                        correction: shared.correction,
+                        correctionEnabled: shared.correction != nil ? shared.correctionEnabled : false,
+                        createdAt: now
+                    )
+                )
+            }
+        case .libraryOnly:
+            break
+        }
+
+        return profile
+    }
+
     /// Records that `uid` is in use now, creating its memory if needed. Returns the profile to use.
     @discardableResult
     public mutating func activate(deviceUID uid: String, name: String, kind: OutputKind, fallback: UUID,
                                   now: Date = Date()) -> UUID {
+        if devices[uid] == nil, kind != .builtIn, !pendingImports.isEmpty {
+            let cleanedLower = SharedProfile.cleanHeadphoneName(name).lowercased()
+            var bestMatch: (index: Int, score: Double, createdAt: Date)?
+
+            for (index, pending) in pendingImports.enumerated() {
+                guard profile(pending.profileID) != nil else { continue }
+                let score: Double
+                if cleanedLower == pending.headphone.lowercased() {
+                    score = 1.0
+                } else {
+                    let s = HeadphoneMatcher.score(device: name, candidate: pending.headphone)
+                    guard s >= 0.75 else { continue }
+                    score = s
+                }
+
+                if let current = bestMatch {
+                    if (score, pending.createdAt) > (current.score, current.createdAt) {
+                        bestMatch = (index, score, pending.createdAt)
+                    }
+                } else {
+                    bestMatch = (index, score, pending.createdAt)
+                }
+            }
+
+            if let bestMatch {
+                let matched = pendingImports.remove(at: bestMatch.index)
+                devices[uid] = DeviceMemory(
+                    name: name,
+                    kind: kind,
+                    profileID: matched.profileID,
+                    correction: matched.correction,
+                    correctionEnabled: matched.correctionEnabled,
+                    suggestionDismissed: matched.correction != nil,
+                    lastUsed: now
+                )
+                return matched.profileID
+            }
+        }
+
         let id = profileID(forDevice: uid, kind: kind, fallback: fallback)
         var memory = devices[uid] ?? DeviceMemory(name: name, kind: kind, profileID: id)
         memory.name = name
@@ -135,6 +317,7 @@ public struct Library: Codable, Equatable, Sendable {
         for (uid, memory) in devices where memory.profileID == id {
             devices[uid]?.profileID = replacement
         }
+        pendingImports.removeAll { $0.profileID == id }
         return replacement
     }
 }

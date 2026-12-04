@@ -94,7 +94,15 @@ final class StatusBarController: NSObject, NSWindowDelegate {
 
     // MARK: Panel
 
-    private func openPanel() {
+    func openPanel() {
+        if panel.isVisible && clickMonitor != nil {
+            panel.alphaValue = 1
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+
         guard let button = statusItem.button, let buttonWindow = button.window else { return }
         let iconRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         let screen = buttonWindow.screen ?? NSScreen.main
@@ -115,14 +123,21 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         // Close on any click outside the app (other apps, the desktop, other menu bar items).
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
             [weak self] _ in
-            MainActor.assumeIsolated { self?.closePanel() }
+            MainActor.assumeIsolated {
+                guard let self, !self.model.isPresentingExternalUI, NSApp.modalWindow == nil else { return }
+                self.closePanel()
+            }
         }
-        // Escape closes, unless a text field is using it.
+        // Escape closes share/import mode or the panel, unless a text field is using it.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return event }
             let handled = MainActor.assumeIsolated { () -> Bool in
                 guard let self, !(self.panel.firstResponder is NSTextView) else { return false }
-                self.closePanel()
+                if self.model.panelMode != .equaliser {
+                    self.model.closeShareOrImport()
+                } else {
+                    self.closePanel()
+                }
                 return true
             }
             return handled ? nil : event
@@ -182,6 +197,14 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         }
 
         menu.addItem(.separator())
+        let share = NSMenuItem(title: "Share Profile…", action: #selector(shareFromMenu), keyEquivalent: "")
+        share.target = self
+        menu.addItem(share)
+        let importItem = NSMenuItem(title: "Import Profile…", action: #selector(importFromMenu), keyEquivalent: "")
+        importItem.target = self
+        menu.addItem(importItem)
+
+        menu.addItem(.separator())
         let open = NSMenuItem(title: "Open eqo…", action: #selector(openFromMenu), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
@@ -196,6 +219,16 @@ final class StatusBarController: NSObject, NSWindowDelegate {
 
     @objc private func selectProfile(_ item: NSMenuItem) {
         if let id = item.representedObject as? UUID { model.selectProfile(id) }
+    }
+
+    @objc private func shareFromMenu() {
+        model.openShare()
+        openPanel()
+    }
+
+    @objc private func importFromMenu() {
+        model.openImport()
+        openPanel()
     }
 
     @objc private func openFromMenu() { openPanel() }
